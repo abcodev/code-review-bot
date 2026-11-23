@@ -68,7 +68,7 @@ CANCEL_REACTIONS = {"x", "heavy_multiplication_x", "negative_squared_cross_mark"
 
 LIMIT = {"timeout": 90 * 60, "budget": "25"}
 LIMIT_RETRY_SECONDS = 10 * 60
-USAGE_LIMIT = re.compile(r"hit your (session|weekly|monthly spend|usage) limit|usage limit|rate limit", re.I)
+USAGE_LIMIT = re.compile(r"hit your [\w -]+? limit|usage limit|rate limit", re.I)  # 5-hour 처럼 기간 이름이 바뀌어도 잡는다
 ENGINES = ("claude", "codex")
 ENGINE_RULES = {
     "claude": ("- 셸 명령은 자유롭게 쓴다. 다만 git commit·push·merge·rebase·reset --hard·tag, curl·wget·ssh 같은 외부 전송, security·sudo 는 막혀 있다.\n"
