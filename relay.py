@@ -619,7 +619,6 @@ def review(cfg, slack, state, repo, pr_id, channel=None, root=None, round_hint=N
     key = f"{repo}#{pr_id}"
     pr = bb.request("GET", bb.pr_path(repo, pr_id))
     link = f"<{pr['links']['html']['href']}|{key}>"
-    head = pr["source"]["commit"]["hash"]
 
     def done(text):
         if dry:
@@ -631,8 +630,36 @@ def review(cfg, slack, state, repo, pr_id, channel=None, root=None, round_hint=N
         return done(f"{link} 이 저장소는 제 자동 리뷰 대상이 아닙니다.")
     if pr["state"] != "OPEN":
         return done(f"{link} PR 이 {pr['state']} 상태라 리뷰하지 않았습니다.")
-    base = review_base(state, key, repo, pr_id, my_review_comments(repo, pr_id))
 
+    res, mode, head = review_once(cfg, state, key, repo, pr_id, pr, dry)
+    if dry:
+        return None
+    if not res.get("posted"):
+        # 프롬프트에 리뷰 시작 때 커밋이 박혀 있어, 그사이 소스가 움직였으면 같은 프롬프트로는 또 멈춘다
+        pr = bb.request("GET", bb.pr_path(repo, pr_id))
+        if pr["state"] != "OPEN":
+            log.warning("게시 안 됨 — PR 이 %s 라 다시 실행하지 않음 %s", pr["state"], key)
+            return notify(f"{key} 자동 리뷰 미게시 — PR 이 {pr['state']} 상태"[:200])
+        moved = not same_commit(head, pr["source"]["commit"]["hash"])
+        log.warning("게시 안 됨 — %s 다시 실행 %s: %s", "새 커밋 기준으로" if moved else "한 번",
+                    key, res.get("skipped_reason"))
+        res, mode, head = review_once(cfg, state, key, repo, pr_id, pr, dry)
+    if not res.get("posted"):
+        notify(f"{key} 자동 리뷰 미게시 — {res.get('skipped_reason', '')}"[:200])
+    round_no = round_hint or (state.rounds[key] + 1 if key in state.rounds else 1 if mode == "first" else None)
+    if res.get("posted"):
+        state.record(key, head, round_no)
+    if res["denied"]:  # 스레드에는 올리지 않는다 — 허용 목록 보강용으로 로그만
+        log.warning("권한 거부 %d건 %s — logs/*.json 의 permission_denials 참고", res["denied"], key)
+    if res.get("posted"):  # 실패·미게시는 스레드에 올리지 않는다 — 로그·Mac 알림으로만
+        text = reply_text(link, mode, res, round_no)
+        done(text.replace("완료했습니다", "완료했습니다 (Codex)", 1) if res.get("engine") == "codex" else text)
+
+
+def review_once(cfg, state, key, repo, pr_id, pr, dry):
+    """받은 PR 정보의 소스 커밋을 전용 워크트리에 받아 한 번 리뷰한다. (결과, 모드, 리뷰한 커밋)."""
+    head = pr["source"]["commit"]["hash"]
+    base = review_base(state, key, repo, pr_id, my_review_comments(repo, pr_id))
     wt = prepare_worktree(repo, pr)
     try:
         if same_commit(base, head):  # 새 커밋이 없어도 재리뷰 요청이면 PR 댓글 반박·설명에 답한다
@@ -642,22 +669,9 @@ def review(cfg, slack, state, repo, pr_id, channel=None, root=None, round_hint=N
         prompt = build_prompt(cfg, repo, pr, mode, base, size(rows))
         if dry:
             print(f"[{pr['state']}] mode={mode} base={base} ({size(rows)})\n\n{prompt}")
-            return None
+            return None, mode, head
         log.info("리뷰 시작 %s %s (%s)", key, mode, size(rows))
-        res = run_engine(cfg, prompt, wt)
-        if not res.get("posted"):
-            log.warning("게시 안 됨 — 한 번 다시 실행 %s: %s", key, res.get("skipped_reason"))
-            res = run_engine(cfg, prompt, wt)
-        if not res.get("posted"):
-            notify(f"{key} 자동 리뷰 미게시 — {res.get('skipped_reason', '')}"[:200])
-        round_no = round_hint or (state.rounds[key] + 1 if key in state.rounds else 1 if mode == "first" else None)
-        if res.get("posted"):
-            state.record(key, head, round_no)
-        if res["denied"]:  # 스레드에는 올리지 않는다 — 허용 목록 보강용으로 로그만
-            log.warning("권한 거부 %d건 %s — logs/*.json 의 permission_denials 참고", res["denied"], key)
-        if res.get("posted"):  # 실패·미게시는 스레드에 올리지 않는다 — 로그·Mac 알림으로만
-            text = reply_text(link, mode, res, round_no)
-            done(text.replace("완료했습니다", "완료했습니다 (Codex)", 1) if res.get("engine") == "codex" else text)
+        return run_engine(cfg, prompt, wt), mode, head
     finally:
         with named_lock(f"git:{repo}"):
             git(REPO_ROOT / repo, "worktree", "remove", "--force", str(wt), check=False)
