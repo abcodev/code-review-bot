@@ -96,9 +96,20 @@ fi
 cp "$DEST/$LABEL.plist" "$PLIST"
 BEFORE=$(wc -l < "$DEST/logs/relay.log" 2>/dev/null || echo 0)
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
-sleep 8
-NEW_LOG=$(tail -n +$((BEFORE + 1)) "$DEST/logs/relay.log" 2>/dev/null)
+# bootout 은 바로 끝나지 않는다 — 내려가는 중에 bootstrap 하면 등록이 거부되고 데몬이 꺼진 채로 남는다
+for _ in $(seq 1 30); do launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || break; sleep 1; done
+if ! launchctl bootstrap "gui/$(id -u)" "$PLIST"; then
+  sleep 3
+  if ! launchctl bootstrap "gui/$(id -u)" "$PLIST"; then
+    ng "launchd 등록 실패 — launchctl bootstrap gui/$(id -u) $PLIST 를 다시 실행해 주세요"
+    exit 1
+  fi
+fi
+for _ in $(seq 1 30); do  # 이어서 처리할 요청이 있으면 연결이 몇 초 늦다
+  NEW_LOG=$(tail -n +$((BEFORE + 1)) "$DEST/logs/relay.log" 2>/dev/null)
+  echo "$NEW_LOG" | grep -q "연결됨" && break
+  sleep 1
+done
 if echo "$NEW_LOG" | grep -q "연결됨"; then
   ok "데몬 실행 중 — $(echo "$NEW_LOG" | grep "연결됨" | tail -1)"
 else
