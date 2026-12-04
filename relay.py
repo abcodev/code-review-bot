@@ -48,9 +48,10 @@ BB = Path(CONFIG_DATA.get("bb", BASE / "bb.py")).expanduser()
 POSTING = Path(CONFIG_DATA.get("posting_rules", BASE / "posting.md")).expanduser()
 
 APP_BOT_ID = "B0C7A354S2W"   # 공용 「코드리뷰」 앱이 남긴 메시지 표식
+ATTRIBUTION_BLOCK = "mcp_attribution_footer"   # Claude 커넥터가 붙이는 「다음을 사용하여 보냄 @Claude」 — text 에도 들어간다(12-04 실측)
 APP_ID = "A0C7DT4A8F6"       # 이 앱을 거쳐 사람 토큰으로 올린 글에도 bot_id 가 붙는다(B0C7DTW894L, 12-04 실측)
 POLL_SECONDS = 20
-UPDATE_SECONDS = 30 * 60
+UPDATE_SECONDS = 2 * 60
 SOURCE_FILE = BASE / "source"   # install.sh 가 남기는 원본 저장소 경로 — 없으면 자동 업데이트를 하지 않는다
 CODE_FILES = ("relay.py", "prompt.md", "schema.json", "schema.codex.json", "bb.py", "posting.md")
 THREAD_POLL_EVERY = 3     # 스레드 재리뷰 확인은 1분마다
@@ -260,8 +261,18 @@ def partner_dms(slack, partners):
 
 
 def by_person(m):
-    """사람이 올린 글인가 — `relay.py post` 로 올린 글은 bot_id 가 붙어도 본인 글이다. 다른 앱(Claude 커넥터 등)으로 보낸 글은 아니다."""
+    """사람이 올린 글인가 — `relay.py post` 로 올린 글은 bot_id 가 붙어도 본인 글이다. Claude 커넥터 글은 bot_id 없이 app_id 만 붙는다(12-04 실측)."""
     return bool(m.get("user")) and not m.get("subtype") and (not m.get("bot_id") or m.get("app_id") == APP_ID)
+
+
+def body(m):
+    """요청 판별용 본문 — 커넥터 보냄 표시를 뺀다. 그대로 두면 링크만 있는 글이 아니게 되고, 표시 속 Claude 멘션이 지정 리뷰어로 읽힌다."""
+    text = m.get("text", "")
+    for block in m.get("blocks") or []:
+        if block.get("block_id") == ATTRIBUTION_BLOCK:
+            for element in block.get("elements", []):
+                text = text.replace(element.get("text", ""), "")
+    return text.strip()
 
 
 def link_only(text):
@@ -279,7 +290,7 @@ def tidy_own_links(slack, me, channel, messages):
     내 토큰으로는 내 메시지만 고칠 수 있어 요청자 Mac 이 맡는다. 같은 메시지를 고치므로 상대 Mac 의 👀·처리 기록은 그대로다.
     """
     for m in messages:
-        text = m.get("text", "")
+        text = body(m)
         if m.get("user") != me or not by_person(m) or not link_only(text):
             continue
         links = list(dict.fromkeys((r, int(i)) for r, i in PR_LINK.findall(text)))
@@ -309,7 +320,7 @@ def _pick_requests(state, me, partners, channel, messages, auto=None):
     found = []
     for m in sorted(messages, key=lambda m: float(m["ts"])):
         state.cursor[channel] = max(state.cursor[channel], m["ts"], key=float)
-        text = m.get("text", "")
+        text = body(m)
         requester = REQUESTER.match(text)
         if m.get("bot_id") == APP_BOT_ID and requester:
             user = requester.group(1)
