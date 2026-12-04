@@ -384,12 +384,16 @@ def thread_requests(slack, state, me, partners):
 
 def _pick_rereviews(state, me, partners, root, info, replies):
     found, cancels = [], []
+    parent = next((m for m in replies if m["ts"] == root), {})  # conversations.replies 는 부모 글을 늘 함께 준다
+    named = REQUESTER.match(parent.get("text", ""))
+    requester = named.group(1) if named else parent.get("user")
     for m in replies:
         if m["ts"] == root or float(m["ts"]) <= float(info["cursor"]):
             continue
         info["cursor"] = max(info["cursor"], m["ts"], key=float)
         user, text = m.get("user"), m.get("text", "")
-        if m.get("bot_id") or m["ts"] in state.handled:
+        # 이 앱 표식은 봇 완료 답글에도 붙는다. 요청자가 앱을 거쳐 단 답글만 사람 글로 본다 — 다른 리뷰어 봇 답글로 재리뷰가 돌지 않게
+        if (m.get("bot_id") and not (m.get("app_id") == APP_ID and user == requester)) or m["ts"] in state.handled:
             continue
         if CANCEL_TEXT.search(text) and (user == me or user in partners):
             cancels.append(root)
