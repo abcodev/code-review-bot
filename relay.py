@@ -14,6 +14,7 @@
   relay.py dry <PR 링크>    # 재리뷰 판별·프롬프트만 출력. 실행·게시하지 않음
   relay.py engine [claude|codex] [모델|default]   # 리뷰 엔진·모델 확인/변경. 재시작 없이 다음 리뷰부터
   relay.py requeue [ts…]    # 데몬을 멈춘 상태에서 — 최근 24시간 상대방 요청 중 끝나지 않은 것(과 지정한 ts)을 처리 목록에 다시 넣는다
+  relay.py post <PR 링크…>  # 코드리뷰 채널에 링크만 내 이름으로 올린다. 링크마다 메시지 하나
 """
 import importlib.util
 import json
@@ -47,6 +48,7 @@ BB = Path(CONFIG_DATA.get("bb", BASE / "bb.py")).expanduser()
 POSTING = Path(CONFIG_DATA.get("posting_rules", BASE / "posting.md")).expanduser()
 
 APP_BOT_ID = "B0C7A354S2W"   # 공용 「코드리뷰」 앱이 남긴 메시지 표식
+APP_ID = "A0C7DT4A8F6"       # 이 앱을 거쳐 사람 토큰으로 올린 글에도 bot_id 가 붙는다(B0C7DTW894L, 12-04 실측)
 POLL_SECONDS = 20
 UPDATE_SECONDS = 30 * 60
 SOURCE_FILE = BASE / "source"   # install.sh 가 남기는 원본 저장소 경로 — 없으면 자동 업데이트를 하지 않는다
@@ -257,6 +259,11 @@ def partner_dms(slack, partners):
             return dms
 
 
+def by_person(m):
+    """사람이 올린 글인가 — `relay.py post` 로 올린 글은 bot_id 가 붙어도 본인 글이다. 다른 앱(Claude 커넥터 등)으로 보낸 글은 아니다."""
+    return bool(m.get("user")) and not m.get("subtype") and (not m.get("bot_id") or m.get("app_id") == APP_ID)
+
+
 def link_only(text):
     return bool(PR_LINK.search(text)) and not re.sub(r"[\s\W_]+", "", SLACK_LINK.sub("", text))
 
@@ -273,7 +280,7 @@ def tidy_own_links(slack, me, channel, messages):
     """
     for m in messages:
         text = m.get("text", "")
-        if m.get("user") != me or m.get("bot_id") or m.get("subtype") or not link_only(text):
+        if m.get("user") != me or not by_person(m) or not link_only(text):
             continue
         links = list(dict.fromkeys((r, int(i)) for r, i in PR_LINK.findall(text)))
         reviewers = [u for u in dict.fromkeys(MENTION.findall(text)) if u != me]
@@ -308,7 +315,7 @@ def _pick_requests(state, me, partners, channel, messages, auto=None):
             user = requester.group(1)
             named = REVIEWERS.search(text)
             named = MENTION.findall(named.group(1)) if named else []
-        elif auto and m.get("user") and not m.get("bot_id") and not m.get("subtype") and auto_request(text):
+        elif auto and by_person(m) and auto_request(text):
             user = m["user"]
             named = [u for u in MENTION.findall(text) if u != user]
         else:
@@ -863,6 +870,17 @@ def requeue(hours=24, force=()):
             print("다시 넣음", m["ts"], links)
 
 
+def post(args):
+    """PR 링크만 코드리뷰 채널에 내 토큰으로 올린다 — 손으로 붙여 넣은 것과 같게 처리된다(문구 정리·상대 Mac 리뷰)."""
+    links = [PR_LINK.search(a) for a in args]
+    if not links or not all(links):
+        sys.exit("사용법: relay.py post https://bitbucket.org/pay-n/<저장소>/pull-requests/<번호> …")
+    slack, channel = slack_client(), CONFIG_DATA.get("channels", DEFAULT_CHANNELS)[0]
+    for repo, pr_id in dict.fromkeys(link.groups() for link in links):
+        res = slack.chat_postMessage(channel=channel, text=pr_url(repo, pr_id))
+        print(f"{repo}#{pr_id} 올림 ts={res['ts']}")
+
+
 def set_engine(args):
     """`relay.py engine claude|codex [모델|default]` — 설정만 바꾼다. 데몬은 다음 리뷰부터 따른다."""
     data = json.loads(CONFIG.read_text())
@@ -891,6 +909,8 @@ def main():
         serve()
     elif cmd == "engine":
         set_engine(sys.argv[2:])
+    elif cmd == "post":
+        post(sys.argv[2:])
     elif cmd == "requeue":
         requeue(force=tuple(sys.argv[2:]))
     elif cmd == "dry" and len(sys.argv) > 2 and PR_LINK.search(sys.argv[2]):
