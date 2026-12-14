@@ -66,6 +66,8 @@ NOT_CODE = re.compile(r"/test/|\.md$|^docs/")
 RE_REVIEW = re.compile(r"리뷰|재검토|다시\s*검토|\d+\s*차")  # 요청 스레드 안 상대방 답글에 「리뷰」·「재검토」가 있으면 다시 돈다
 ROUND = re.compile(r"(\d+)\s*차")
 CANCEL_TEXT = re.compile(r"취소|중지")            # 재리뷰(「리뷰」)보다 먼저 본다 — 「리뷰 취소」는 취소다
+BOT_REPLY = re.compile(r"^<[^>]+> (?:(?:\d+차 |재)?리뷰 완료했습니다|자동 리뷰를 마치지 못했습니다"
+                       r"|이 저장소는 제 자동 리뷰 대상이 아닙니다|PR 이 \w+ 상태라 리뷰하지 않았습니다)")  # reply_text·done 문구
 SLACK_LINK = re.compile(r"<[^>]*>|https?://\S+")   # 링크·멘션 덩어리 — 지우고 남는 말로 요청 여부를 본다
 CANCEL_REACTIONS = {"x", "heavy_multiplication_x", "negative_squared_cross_mark"}
 
@@ -280,7 +282,12 @@ def link_only(text):
 
 
 def auto_request(text):
-    """코드리뷰 채널 본문 메시지가 리뷰 요청인가 — 링크만 있거나 「리뷰」라는 말과 함께일 때만. 「참고로 … 링크」는 아니다."""
+    """코드리뷰 채널 본문 메시지가 리뷰 요청인가 — 링크만 있거나 「리뷰」라는 말과 함께일 때만. 「참고로 … 링크」는 아니다.
+
+    봇 완료 답글도 이 앱 표식이라 사람 글로 읽힌다. 채널 본문에 놓이면 상대 Mac 이 새 요청으로 받아 다시 리뷰했다(12-14 payn_backend#647).
+    """
+    if BOT_REPLY.match(text):
+        return False
     return link_only(text) or (bool(PR_LINK.search(text)) and "리뷰" in text)
 
 
@@ -407,14 +414,28 @@ def _pick_rereviews(state, me, partners, root, info, replies):
     return found, cancels
 
 
+def find_message(slack, channel, ts, root=None):
+    """메시지 하나, 지워졌으면 None — 부모가 지워진 스레드는 replies 가 thread_not_found 를 낸다."""
+    from slack_sdk.errors import SlackApiError
+    try:
+        if root:
+            msgs = slack.conversations_replies(channel=channel, ts=root, oldest=ts, latest=ts, inclusive=True)["messages"]
+        else:
+            msgs = slack.conversations_history(channel=channel, oldest=ts, latest=ts, inclusive=True, limit=1)["messages"]
+    except SlackApiError as e:
+        if e.response.get("error") == "thread_not_found":
+            return None
+        raise
+    found = next((m for m in msgs if m["ts"] == ts), None)
+    return None if not found or found.get("subtype") == "tombstone" else found
+
+
 def cancel_marked(slack, job, allowed):
-    """처리 목록의 요청 메시지(또는 재리뷰 답글)에 요청자·리뷰어가 ❌ 를 달았는가."""
+    """처리 목록의 요청 메시지(또는 재리뷰 답글)가 지워졌거나 요청자·리뷰어가 ❌ 를 달았는가."""
     channel, ts, _, root, _ = job
-    if root:
-        msgs = slack.conversations_replies(channel=channel, ts=root, oldest=ts, latest=ts, inclusive=True)["messages"]
-    else:
-        msgs = slack.conversations_history(channel=channel, oldest=ts, latest=ts, inclusive=True, limit=1)["messages"]
-    target = next((m for m in msgs if m["ts"] == ts), {})
+    target = find_message(slack, channel, ts, root)
+    if target is None:
+        return True  # 지운 요청은 취소다 — 그대로 두면 완료 답글이 채널 본문에 떨어진다(12-14)
     return any(r["name"] in CANCEL_REACTIONS and allowed & set(r.get("users", [])) for r in target.get("reactions", []))
 
 
@@ -645,6 +666,9 @@ def review(cfg, slack, state, repo, pr_id, channel=None, root=None, round_hint=N
     def done(text):
         if dry:
             print(text)
+        elif find_message(slack, channel, root) is None:
+            # 지워진 글을 thread_ts 로 주면 Slack 이 답글을 채널 본문에 올린다
+            log.warning("요청 글이 지워져 답글을 달지 않음 %s %s", key, root)
         else:
             slack.chat_postMessage(channel=channel, thread_ts=root, text=text)
 
