@@ -282,13 +282,13 @@ def link_only(text):
 
 
 def auto_request(text):
-    """코드리뷰 채널 본문 메시지가 리뷰 요청인가 — 링크만 있거나 「리뷰」라는 말과 함께일 때만. 「참고로 … 링크」는 아니다.
+    """코드리뷰 채널 본문 메시지가 리뷰 요청인가 — PR 링크가 있으면 설명이 붙어 있어도 요청이다.
 
     봇 완료 답글도 이 앱 표식이라 사람 글로 읽힌다. 채널 본문에 놓이면 상대 Mac 이 새 요청으로 받아 다시 리뷰했다(12-14 payn_backend#647).
     """
     if BOT_REPLY.match(text):
         return False
-    return link_only(text) or (bool(PR_LINK.search(text)) and "리뷰" in text)
+    return bool(PR_LINK.search(text))
 
 
 def tidy_own_links(slack, me, channel, messages):
