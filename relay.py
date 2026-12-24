@@ -190,6 +190,7 @@ class State:
         self.threads = data.get("threads", {})   # 요청 스레드 → {channel, links, cursor}
         self.rounds = data.get("rounds", {})     # PR → 마지막 리뷰 회차
         self.pending = data.get("pending", [])   # 발견했지만 끝나지 않은 요청 — 재시작해도 이어서 처리한다
+        self.started = data.get("started", {})   # PR → 시작했지만 게시를 마치지 못한 리뷰의 기준 커밋(첫 리뷰면 None)
         self.lock = threading.RLock()  # 일꾼 여럿과 확인 스레드가 함께 고친다
 
     def save(self):
@@ -198,7 +199,8 @@ class State:
             self.threads = {ts: v for ts, v in self.threads.items() if float(ts) >= cutoff}
             STATE.write_text(json.dumps({"reviewed": self.reviewed, "handled": self.handled[-500:],
                                          "cursor": self.cursor, "threads": self.threads,
-                                         "rounds": self.rounds, "pending": self.pending}, indent=1))
+                                         "rounds": self.rounds, "pending": self.pending,
+                                         "started": self.started}, indent=1))
 
     def add_pending(self, job):
         with self.lock:
@@ -213,8 +215,14 @@ class State:
     def reviewed_commit(self, key):
         return self.reviewed.get(key)
 
+    def start(self, key, base):
+        with self.lock:
+            self.started[key] = base
+            self.save()
+
     def record(self, key, commit, round_no):
         with self.lock:
+            self.started.pop(key, None)
             self.reviewed[key] = commit
             self.rounds[key] = round_no or max(self.rounds.get(key, 1), 2)
             self.save()
@@ -555,6 +563,9 @@ MODE_TEXT = {
                    "headline 은 「새 커밋·새 의견이 없어 기존 리뷰를 유지합니다」."),
 }
 
+RESUMED_TEXT = (" **앞선 실행이 끝까지 게시하지 못하고 끊겼다.** 먼저 PR 댓글을 읽어, 이 계정이 이미 단 지적·답글은 다시 달지 않고 "
+                "빠진 지적과 PR 전체 댓글만 이어서 게시한다. 끊긴 실행이 단 지적도 counts 에 넣는다.")
+
 
 def review_rule(cfg):
     command = Path(cfg.get("review_command", "")).expanduser()
@@ -571,14 +582,14 @@ def engine_of(cfg):
     return (engine if engine in ENGINES else "claude"), fresh.get("model")
 
 
-def build_prompt(cfg, repo, pr, mode, base, why):
+def build_prompt(cfg, repo, pr, mode, base, why, resumed=False):
     dst = pr["destination"]["branch"]["name"]
     return (BASE / "prompt.md").read_text().format(
         url=pr["links"]["html"]["href"], repo=repo, pr_id=pr["id"], title=pr["title"],
         src_branch=pr["source"]["branch"]["name"], src_commit=pr["source"]["commit"]["hash"],
         dst_branch=dst, why=why, bb=BB, posting=POSTING, scratch=SCRATCH, review_rule=review_rule(cfg),
         engine_rules=ENGINE_RULES[engine_of(cfg)[0]],
-        mode=MODE_TEXT[mode].format(base=base, dst=dst))
+        mode=MODE_TEXT[mode].format(base=base, dst=dst) + (RESUMED_TEXT if resumed else ""))
 
 
 def run_engine(cfg, prompt, wt):
@@ -705,18 +716,21 @@ def review(cfg, slack, state, repo, pr_id, channel=None, root=None, round_hint=N
 def review_once(cfg, state, key, repo, pr_id, pr, dry):
     """받은 PR 정보의 소스 커밋을 전용 워크트리에 받아 한 번 리뷰한다. (결과, 모드, 리뷰한 커밋)."""
     head = pr["source"]["commit"]["hash"]
-    base = review_base(state, key, repo, pr_id, my_review_comments(repo, pr_id))
+    # 게시 도중 끊긴 리뷰가 남긴 댓글을 지난 리뷰로 보면 나머지 지적이 사라진다 — 끊긴 리뷰의 기준으로 다시 본다
+    resumed = key in state.started
+    base = state.started[key] if resumed else review_base(state, key, repo, pr_id, my_review_comments(repo, pr_id))
     wt = prepare_worktree(repo, pr)
     try:
         if same_commit(base, head):  # 새 커밋이 없어도 재리뷰 요청이면 PR 댓글 반박·설명에 답한다
             mode, rows = "discussion", []
         else:
             mode, rows = scope(wt, pr["destination"]["branch"]["name"], base)
-        prompt = build_prompt(cfg, repo, pr, mode, base, size(rows))
+        prompt = build_prompt(cfg, repo, pr, mode, base, size(rows), resumed)
         if dry:
             print(f"[{pr['state']}] mode={mode} base={base} ({size(rows)})\n\n{prompt}")
             return None, mode, head
-        log.info("리뷰 시작 %s %s (%s)", key, mode, size(rows))
+        log.info("리뷰 시작 %s %s%s (%s)", key, mode, " 이어서" if resumed else "", size(rows))
+        state.start(key, base)
         return run_engine(cfg, prompt, wt), mode, head
     finally:
         with named_lock(f"git:{repo}"):
